@@ -115,6 +115,15 @@ MODEL_EXTS = (".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".gguf", "
 # so the runner copies the job files here and passes this path instead.
 # Kept out of /tmp/comfyui because ComfyUI clears its temp directory on boot.
 STAGED_INPUT_DIR = Path("/tmp/spark-fuse-input")
+# Halo Hues: large input files (videos) are not sent in the job's upload. The
+# bridge puts them in the ShareSync model library under inputs/ (mounted at
+# MODEL_BASE_DIR/inputs) and lists them in this file; the runner copies them
+# into STAGED_INPUT_DIR before ComfyUI starts.
+LIBRARY_INPUTS_PATH = INPUT_DIR / "spark_fuse_library_inputs.json"
+INPUT_LIBRARY_DIR = Path(os.environ.get("INPUT_LIBRARY_DIR", str(Path(MODEL_BASE_DIR) / "inputs")))
+# A file uploaded seconds before submit can take a moment to show up on the
+# mount; wait this long for it before failing the job.
+LIBRARY_APPEAR_WAIT = int(os.environ.get("LIBRARY_APPEAR_WAIT", "300"))
 
 
 class WorkflowFailure(Exception):
@@ -479,6 +488,86 @@ def stage_input_directory():
     files = [p for p in STAGED_INPUT_DIR.rglob("*") if p.is_file()]
     total = sum(p.stat().st_size for p in files)
     log(f"staged input: {len(files)} file(s), {total:,} bytes -> {STAGED_INPUT_DIR}")
+
+
+def _library_copy(src, dest, size):
+    """Copy one library input to local disk, retrying EIO reads (a full asset
+    cache) from the same offset, like the model prefetch."""
+    import errno
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    copied, waited, started, last_note = 0, 0.0, time.time(), time.time()
+    fd = os.open(src, os.O_RDONLY)
+    try:
+        with open(tmp, "wb") as fout:
+            while copied < size:
+                try:
+                    buf = os.pread(fd, min(64 * 1024 * 1024, size - copied), copied)
+                except OSError as err:
+                    if err.errno != errno.EIO or waited >= PREFETCH_EIO_WAIT:
+                        raise
+                    pause = min(60, 10 + waited / 4)
+                    log(f"input library: read error on {src.name}; retrying in {pause:.0f}s")
+                    time.sleep(pause)
+                    waited += pause
+                    continue
+                if not buf:
+                    break
+                fout.write(buf)
+                copied += len(buf)
+                if time.time() - last_note >= 60:
+                    last_note = time.time()
+                    log(f"input library: {src.name} {copied / 2**20:,.0f}/{size / 2**20:,.0f} MiB")
+    finally:
+        os.close(fd)
+    if copied != size:
+        tmp.unlink(missing_ok=True)
+        raise OSError(f"copied {copied} of {size} bytes")
+    os.chmod(tmp, 0o644)
+    tmp.rename(dest)
+    return time.time() - started
+
+
+def fetch_library_inputs():
+    """Copy the input files the bridge left in the ShareSync input library
+    (see LIBRARY_INPUTS_PATH) into ComfyUI's input directory. A real copy, for
+    the same reason stage_input_directory() copies: ComfyUI rejects input paths
+    that resolve outside its input directory."""
+    if not LIBRARY_INPUTS_PATH.is_file():
+        return
+    try:
+        entries = json.loads(LIBRARY_INPUTS_PATH.read_text(encoding="utf-8")).get("files") or []
+    except (OSError, ValueError) as err:
+        die(2, f"cannot read {LIBRARY_INPUTS_PATH}: {err}")
+    for entry in entries:
+        name = str(entry.get("name") or "").replace("\\", "/").strip("/")
+        size = int(entry.get("size") or 0)
+        if not name or ".." in name.split("/"):
+            die(2, f"bad input library entry: {entry!r}")
+        src = INPUT_LIBRARY_DIR / name
+        dest = STAGED_INPUT_DIR / name
+        waited = 0
+        while True:
+            try:
+                have = src.stat().st_size
+            except OSError:
+                have = None
+            if have == size:
+                break
+            if waited >= LIBRARY_APPEAR_WAIT:
+                die(2, f"input file {name} is not in the ShareSync input library "
+                       f"({src}; expected {size:,} bytes, found "
+                       f"{'nothing' if have is None else f'{have:,} bytes'}). "
+                       "Queue the job again; the panel re-uploads it if needed.")
+            if waited == 0:
+                log(f"input library: waiting for {name} to appear on {INPUT_LIBRARY_DIR}")
+            time.sleep(10)
+            waited += 10
+        try:
+            secs = _library_copy(src, dest, size)
+        except OSError as err:
+            die(2, f"could not copy input {name} from the ShareSync input library: {err}")
+        log(f"input library: {name} ({size / 2**20:,.0f} MiB) ready in {secs:.0f}s")
 
 
 def start_comfyui():
@@ -886,6 +975,7 @@ def main():
     check_output_writable()
     write_extra_model_paths()
     stage_input_directory()
+    fetch_library_inputs()
     prefetch = None
     if PREFETCH_MODELS:
         import threading
