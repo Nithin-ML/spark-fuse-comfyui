@@ -935,6 +935,44 @@ def run_manifest(proc, entries):
     return 1 if any_failed else 0
 
 
+# Halo Hues: /output is an rclone mount that uploads to ShareSync in the
+# background. When the container exits, Spark Fuse allows only 60 seconds for
+# queued uploads to finish ("output_drain_failed"), which a large .mov written
+# on a machine far from ShareSync (e.g. Ohio or London) cannot meet, so the
+# video is lost while the small .png makes it. Before exiting, give the
+# upload time in proportion to the output size.
+OUTPUT_SETTLE_MBPS = float(os.environ.get("OUTPUT_SETTLE_MBPS", "3"))
+OUTPUT_SETTLE_MAX = int(os.environ.get("OUTPUT_SETTLE_MAX", "1200"))
+JOB_STARTED = time.time()
+
+
+def settle_outputs():
+    """Wait for /output uploads (size / OUTPUT_SETTLE_MBPS seconds, at most
+    OUTPUT_SETTLE_MAX). Logs every minute so the inactivity check stays quiet."""
+    if OUTPUT_SETTLE_MBPS <= 0 or not OUTPUT_DIR.is_dir():
+        return
+    total = 0
+    for f in OUTPUT_DIR.rglob("*"):
+        try:
+            if f.is_file() and f.stat().st_mtime >= JOB_STARTED - 60:
+                total += f.stat().st_size
+        except OSError:
+            pass
+    wait = min(OUTPUT_SETTLE_MAX, int(total / (OUTPUT_SETTLE_MBPS * 2**20)))
+    if wait < 5:
+        return
+    log(f"waiting {wait}s for {total / 2**20:,.0f} MiB of output to upload to ShareSync "
+        "before exiting (Spark Fuse allows only 60s after exit)")
+    left = wait
+    while left > 0:
+        step = min(60, left)
+        time.sleep(step)
+        left -= step
+        if left > 0:
+            log(f"output upload: {left}s left")
+    log("output upload wait done")
+
+
 def shutdown(proc):
     if proc.poll() is not None:
         return
@@ -1017,6 +1055,10 @@ def main():
         # this a job that stops early keeps copying (and running) for minutes.
         PREFETCH_CANCEL.set()
         shutdown(proc)
+        try:
+            settle_outputs()
+        except Exception as err:  # noqa: BLE001 - never fail a job here
+            log(f"output upload wait skipped: {err}")
 
     if manifest is not None:
         if exit_code == 0:
