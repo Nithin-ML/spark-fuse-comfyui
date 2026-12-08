@@ -159,6 +159,12 @@
       "folder": "ComfyUI-MiniMaxH3-TemporalWindow-SpatialTiles",
       "commit": "2dae4c43572d74495c6f660607f4db7578b699df",
       "required": false
+    },
+    {
+      "repo": "https://github.com/sumitchatterjee13/nuke-nodes-comfyui",
+      "folder": "nuke-nodes",
+      "commit": "c2435532d532fe841ac929ebc49e755b3c06c36e",
+      "required": false
     }
   ]
 }
